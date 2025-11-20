@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>QuestReader AR</title>
+   
+    <!-- Tailwind CSS for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+   
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+   
+    <!-- Babel for compiling JSX in the browser -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+   
+    <!-- JSZip (Required dependency for ePub.js) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.1.5/jszip.min.js"></script>
+   
+    <!-- ePub.js Library -->
+    <script src="https://cdn.jsdelivr.net/npm/epubjs/dist/epub.min.js"></script>
+
+    <!-- LocalForage (for easy IndexedDB storage) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/localforage/1.10.0/localforage.min.js"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        /* CRITICAL FOR QUEST PASSTHROUGH:
+           The body and html must allow transparency.
+           The Quest browser renders 'transparent' as the camera feed.
+        */
+        body, html {
+            height: 100%;
+            width: 100%;
+            overflow: hidden; /* Prevent scrolling the app shell */
+            transition: background-color 0.3s ease;
+        }
+
+        /* Normal VR Mode: Immersive Dark Background */
+        body.mode-normal {
+            background-color: #111827; /* Tailwind Gray 900 */
+            color: #e5e7eb;
+        }
+
+        /* AR Passthrough Mode: Transparent Background */
+        body.mode-passthrough {
+            background-color: rgba(0, 0, 0, 0) !important;
+            color: #ffffff;
+        }
+       
+        /* Enhanced Text Readability for AR Mode */
+        body.mode-passthrough .readable-text {
+            text-shadow: 0 2px 4px rgba(0,0,0,0.9), 0 0 10px rgba(0,0,0,0.7);
+            font-weight: 600;
+        }
+
+        /* Layout Containers */
+        .app-container {
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* Remove default iframe border from ePub.js */
+        .epub-view > iframe {
+            border: none !important;
+        }
+
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #6b7280; }
+
+        /* Animations */
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .animate-fade-in { animation: fadeIn 0.3s ease-out forwards; }
+
+        /* Loader */
+        .loader {
+            border: 4px solid rgba(255, 255, 255, 0.1);
+            border-left-color: #60a5fa;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="mode-normal">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // --- Database Setup ---
+        localforage.config({
+            name: 'QuestReaderLibrary',
+            storeName: 'books' // IndexedDB store name
+        });
+
+        // --- Main Application Component ---
+        const App = () => {
+            const [view, setView] = useState('library'); // 'library' | 'reader'
+            const [library, setLibrary] = useState([]);
+            const [currentBookData, setCurrentBookData] = useState(null);
+            const [isPassthrough, setIsPassthrough] = useState(false);
+            const [loading, setLoading] = useState(false);
+            const [loadingMsg, setLoadingMsg] = useState('');
+
+            // Initial Load
+            useEffect(() => {
+                loadLibrary();
+                // Lucide icons init
+                if (window.lucide) window.lucide.createIcons();
+            }, []);
+
+            // Update Icons when view changes
+            useEffect(() => {
+                if (window.lucide) window.lucide.createIcons();
+            }, [view, library, isPassthrough]);
+
+            // Toggle Passthrough Mode
+            useEffect(() => {
+                document.body.className = isPassthrough ? 'mode-passthrough' : 'mode-normal';
+            }, [isPassthrough]);
+
+            // --- Library Functions ---
+
+            const loadLibrary = async () => {
+                try {
+                    const keys = await localforage.keys();
+                    const books = [];
+                    // We only load metadata for the list, not the full blob to keep it fast
+                    for (const key of keys) {
+                        if (key.endsWith('_meta')) {
+                            const meta = await localforage.getItem(key);
+                            if (meta) books.push({ ...meta, id: key.replace('_meta', '') });
+                        }
+                    }
+                    // Sort by newest first
+                    setLibrary(books.sort((a, b) => b.timestamp - a.timestamp));
+                } catch (err) {
+                    console.error("Library load error:", err);
+                }
+            };
+
+            const handleFileUpload = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+               
+                setLoading(true);
+                setLoadingMsg('Saving to headset...');
+               
+                try {
+                    const id = Date.now().toString();
+                    const meta = {
+                        title: file.name.replace('.epub', ''),
+                        dateAdded: new Date().toLocaleDateString(),
+                        timestamp: Date.now(),
+                        size: (file.size / 1024 / 1024).toFixed(2) + ' MB'
+                    };
+
+                    // 1. Save the heavy file blob
+                    await localforage.setItem(id, file);
+                    // 2. Save the lightweight metadata
+                    await localforage.setItem(id + '_meta', meta);
+
+                    await loadLibrary();
+                    setLoading(false);
+                } catch (err) {
+                    console.error("Storage failed", err);
+                    alert("Failed to save book. Your browser storage might be full.");
+                    setLoading(false);
+                }
+            };
+
+            const deleteBook = async (id, e) => {
+                e.stopPropagation(); // Prevent opening the book
+                if (!confirm("Remove this book from library?")) return;
+               
+                setLoading(true);
+                await localforage.removeItem(id);
+                await localforage.removeItem(id + '_meta');
+                await loadLibrary();
+                setLoading(false);
+            };
+
+            const openBook = async (id) => {
+                setLoading(true);
+                setLoadingMsg('Opening book...');
+                try {
+                    const blob = await localforage.getItem(id);
+                    const meta = await localforage.getItem(id + '_meta');
+                   
+                    if (blob) {
+                        setCurrentBookData({ blob, meta, id });
+                        setView('reader');
+                    } else {
+                        alert("Error: Book file not found in storage.");
+                        // Cleanup orphan meta if needed
+                        await localforage.removeItem(id + '_meta');
+                        loadLibrary();
+                    }
+                } catch (err) {
+                    console.error("Load failed", err);
+                    alert("Failed to open book.");
+                }
+                setLoading(false);
+            };
+
+            // --- Render ---
+
+            return (
+                <div className="app-container p-4 relative">
+                    {/* Header Bar */}
+                    <div className={`flex justify-between items-center mb-4 p-4 rounded-xl transition-colors z-50 ${isPassthrough ? 'bg-black/40 backdrop-blur-md border border-white/10' : 'bg-gray-800 shadow-lg'}`}>
+                        <div className="flex items-center gap-4">
+                            {view === 'reader' && (
+                                <button onClick={() => setView('library')} className="p-3 hover:bg-white/10 rounded-full transition-colors">
+                                    <i data-lucide="arrow-left" className="w-6 h-6"></i>
+                                </button>
+                            )}
+                            <div>
+                                <h1 className={`text-xl font-bold tracking-wider ${isPassthrough ? 'text-white drop-shadow-md' : 'text-blue-400'}`}>
+                                    {view === 'library' ? 'QUEST READER' : currentBookData?.meta?.title}
+                                </h1>
+                                {view === 'reader' && isPassthrough && (
+                                    <span className="text-xs text-blue-200 font-bold bg-blue-900/50 px-2 py-0.5 rounded">AR MODE</span>
+                                )}
+                            </div>
+                        </div>
+                       
+                        <div className="flex items-center gap-3">
+                            <button
+                                onClick={() => setIsPassthrough(!isPassthrough)}
+                                className={`flex items-center gap-2 px-5 py-3 rounded-lg font-bold transition-all shadow-sm ${isPassthrough ? 'bg-blue-600 text-white ring-2 ring-blue-400 hover:bg-blue-500' : 'bg-gray-700 text-gray-200 hover:bg-gray-600'}`}
+                            >
+                                <i data-lucide={isPassthrough ? "glasses" : "monitor"} className="w-5 h-5"></i>
+                                {isPassthrough ? 'AR Mode ON' : 'Pass-thru'}
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Loading Overlay */}
+                    {loading && (
+                        <div className="absolute inset-0 z-[60] flex flex-col items-center justify-center bg-black/60 backdrop-blur-sm rounded-xl">
+                            <div className="loader mb-4"></div>
+                            <p className="text-white font-semibold">{loadingMsg}</p>
+                        </div>
+                    )}
+
+                    {/* Content Area */}
+                    <div className="flex-1 overflow-hidden relative rounded-xl">
+                       
+                        {view === 'library' ? (
+                            /* --- Library View --- */
+                            <div className="h-full overflow-y-auto pr-2">
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                   
+                                    {/* Upload Button Card */}
+                                    <label className={`cursor-pointer h-48 border-2 border-dashed rounded-xl flex flex-col items-center justify-center gap-3 transition-all group ${isPassthrough ? 'border-white/40 bg-black/20 hover:bg-black/40' : 'border-gray-600 bg-gray-800/50 hover:bg-gray-700'}`}>
+                                        <div className="p-4 bg-blue-600/20 rounded-full group-hover:scale-110 transition-transform">
+                                            <i data-lucide="plus" className="w-8 h-8 text-blue-500"></i>
+                                        </div>
+                                        <span className="text-lg font-medium">Import EPUB</span>
+                                        <span className="text-xs text-gray-400">.epub files only</span>
+                                        <input type="file" accept=".epub" onChange={handleFileUpload} className="hidden" />
+                                    </label>
+
+                                    {/* Book List */}
+                                    {library.map(book => (
+                                        <div
+                                            key={book.id}
+                                            onClick={() => openBook(book.id)}
+                                            className={`relative h-48 p-5 rounded-xl cursor-pointer flex flex-col justify-between group transition-all animate-fade-in ${isPassthrough ? 'bg-black/40 backdrop-blur-md border border-white/10 hover:bg-black/60' : 'bg-gray-800 hover:bg-gray-700 shadow-lg'}`}
+                                        >
+                                            <div className="flex items-start justify-between">
+                                                <div className="pr-2">
+                                                    <h3 className={`font-bold text-lg line-clamp-2 ${isPassthrough ? 'text-shadow-sm' : ''}`}>{book.title}</h3>
+                                                    <p className="text-sm opacity-60 mt-1">{book.dateAdded}</p>
+                                                </div>
+                                                <i data-lucide="book" className="w-6 h-6 opacity-30"></i>
+                                            </div>
+                                           
+                                            <div className="flex justify-between items-end">
+                                                <span className="text-xs font-mono opacity-50 bg-gray-500/10 px-2 py-1 rounded">{book.size}</span>
+                                                <button
+                                                    onClick={(e) => deleteBook(book.id, e)}
+                                                    className="p-3 rounded-lg hover:bg-red-500/20 hover:text-red-400 transition-colors"
+                                                    title="Delete Book"
+                                                >
+                                                    <i data-lucide="trash-2" className="w-5 h-5"></i>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+
+                                {library.length === 0 && !loading && (
+                                    <div className="flex flex-col items-center justify-center h-64 opacity-50">
+                                        <p className="text-lg">Your library is empty.</p>
+                                        <p className="text-sm">Import an EPUB file to start reading.</p>
+                                    </div>
+                                )}
+                            </div>
+                        ) : (
+                            /* --- Reader View --- */
+                            <Reader bookData={currentBookData} isPassthrough={isPassthrough} />
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        // --- Sub-Component: The Book Reader ---
+        const Reader = ({ bookData, isPassthrough }) => {
+            const viewerRef = useRef(null);
+            const [rendition, setRendition] = useState(null);
+            const [fontSize, setFontSize] = useState(120);
+            const [toc, setToc] = useState([]);
+            const [showToc, setShowToc] = useState(false);
+            const [location, setLocation] = useState('');
+            const [currentChapter, setCurrentChapter] = useState('');
+
+            // Initialize ePub.js
+            useEffect(() => {
+                if (!bookData) return;
+
+                // Create Book
+                const book = ePub(bookData.blob);
+               
+                // Render Book
+                const rend = book.renderTo(viewerRef.current, {
+                    width: "100%",
+                    height: "100%",
+                    flow: "paginated",
+                    manager: "default", // Default manager handles resizing better usually
+                });
+
+                setRendition(rend);
+
+                // Display
+                rend.display().then(() => {
+                    applyStyle(rend, fontSize, isPassthrough);
+                });
+
+                // Load TOC
+                book.loaded.navigation.then(nav => setToc(nav.toc));
+
+                // Listeners
+                rend.on("relocated", (loc) => {
+                    setLocation(loc.start.location > 0 ? `${loc.start.location} / ${loc.end.total}` : '');
+                    // Try to find chapter name from TOC based on href
+                    // Note: This is basic mapping, exact chapter detection varies by epub structure
+                });
+
+                // Keyboard Navigation (for controllers mapped to keys)
+                const handleKey = (e) => {
+                    if (e.key === 'ArrowRight') rend.next();
+                    if (e.key === 'ArrowLeft') rend.prev();
+                };
+                document.addEventListener('keyup', handleKey);
+
+                // Cleanup
+                return () => {
+                    if (book) book.destroy();
+                    document.removeEventListener('keyup', handleKey);
+                };
+            }, [bookData.id]); // Re-run only if book ID changes
+
+            // Update Styling dynamically when Passthrough or Font Size changes
+            useEffect(() => {
+                if (rendition) {
+                    applyStyle(rendition, fontSize, isPassthrough);
+                }
+            }, [isPassthrough, fontSize, rendition]);
+
+            // Helper: Apply CSS themes to the Book iframe
+            const applyStyle = (rend, size, passthrough) => {
+                if (!rend) return;
+               
+                // Passthrough Theme: White text, Heavy Shadow, Transparent BG
+                const passthroughTheme = {
+                    "p, span, li, div": {
+                        "color": "#ffffff !important",
+                        "font-weight": "600 !important",
+                        "text-shadow": "2px 2px 2px #000000 !important"
+                    },
+                    "h1, h2, h3, h4": {
+                        "color": "#60a5fa !important",
+                        "text-shadow": "2px 2px 2px #000000 !important"
+                    },
+                    "body": { "background": "transparent !important" },
+                    "a": { "color": "#93c5fd !important" }
+                };
+
+                // Normal Theme: Gray text, Dark BG
+                const normalTheme = {
+                    "p, span, li, div": {
+                        "color": "#d1d5db !important",
+                        "font-weight": "400 !important",
+                        "text-shadow": "none !important"
+                    },
+                    "h1, h2, h3, h4": { "color": "#f3f4f6 !important" },
+                    "body": { "background": "#111827 !important" },
+                    "a": { "color": "#60a5fa !important" }
+                };
+
+                const theme = passthrough ? passthroughTheme : normalTheme;
+
+                rend.themes.default({
+                    "p": {
+                        "font-family": "Helvetica, Arial, sans-serif !important",
+                        "font-size": `${size}% !important`,
+                        "line-height": "1.6 !important",
+                        ...theme["p, span, li, div"]
+                    },
+                    ...theme
+                });
+            };
+
+            return (
+                <div className="h-full flex gap-4 relative">
+                    {/* TOC Sidebar (Overlay) */}
+                    {showToc && (
+                        <div className={`absolute left-0 top-0 bottom-0 w-80 z-30 overflow-y-auto p-4 rounded-r-xl animate-fade-in ${isPassthrough ? 'bg-black/80 backdrop-blur-xl border-r border-white/20' : 'bg-gray-900 shadow-2xl border-r border-gray-700'}`}>
+                            <div className="flex justify-between items-center mb-4 sticky top-0 p-2 rounded">
+                                <h3 className="font-bold text-lg">Table of Contents</h3>
+                                <button onClick={() => setShowToc(false)} className="p-2 hover:bg-white/20 rounded"><i data-lucide="x" className="w-5 h-5"></i></button>
+                            </div>
+                            <ul className="space-y-1">
+                                {toc.map((chapter, idx) => (
+                                    <li key={idx}>
+                                        <button
+                                            onClick={() => { rendition.display(chapter.href); setShowToc(false); }}
+                                            className="w-full text-left text-sm py-3 px-3 rounded-lg hover:bg-white/10 truncate transition-colors"
+                                        >
+                                            {chapter.label.trim() || `Chapter ${idx + 1}`}
+                                        </button>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
+
+                    {/* Click Zone Left (Prev) */}
+                    <div
+                        className="absolute inset-y-0 left-0 w-20 z-10 cursor-pointer hover:bg-white/5 transition-colors flex items-center justify-center group"
+                        onClick={() => rendition?.prev()}
+                        title="Previous Page"
+                    >
+                        <i data-lucide="chevron-left" className="w-12 h-12 opacity-0 group-hover:opacity-100 transition-opacity drop-shadow-md"></i>
+                    </div>
+
+                    {/* Book Viewer Container */}
+                    <div className={`flex-1 h-full rounded-xl overflow-hidden relative ${isPassthrough ? 'bg-transparent' : 'bg-gray-900'}`}>
+                        <div ref={viewerRef} className="h-full w-full"></div>
+                    </div>
+
+                    {/* Click Zone Right (Next) */}
+                    <div
+                        className="absolute inset-y-0 right-0 w-20 z-10 cursor-pointer hover:bg-white/5 transition-colors flex items-center justify-center group"
+                        onClick={() => rendition?.next()}
+                        title="Next Page"
+                    >
+                        <i data-lucide="chevron-right" className="w-12 h-12 opacity-0 group-hover:opacity-100 transition-opacity drop-shadow-md"></i>
+                    </div>
+
+                    {/* Bottom Controls HUD */}
+                    <div className={`absolute bottom-8 left-1/2 transform -translate-x-1/2 flex items-center gap-2 p-2 rounded-xl z-20 transition-colors ${isPassthrough ? 'bg-black/70 backdrop-blur border border-white/20' : 'bg-gray-800 shadow-xl border border-gray-700'}`}>
+                        <button onClick={() => setShowToc(!showToc)} className="p-3 hover:bg-white/10 rounded-lg transition-colors" title="Chapters">
+                            <i data-lucide="list" className="w-6 h-6"></i>
+                        </button>
+                        <div className="w-px h-8 bg-white/20 mx-1"></div>
+                        <button onClick={() => setFontSize(s => Math.max(80, s - 10))} className="p-3 hover:bg-white/10 rounded-lg transition-colors" title="Decrease Font">
+                            <i data-lucide="minus" className="w-6 h-6"></i>
+                        </button>
+                        <span className="font-mono text-sm min-w-[3rem] text-center opacity-80">{fontSize}%</span>
+                        <button onClick={() => setFontSize(s => Math.min(300, s + 10))} className="p-3 hover:bg-white/10 rounded-lg transition-colors" title="Increase Font">
+                            <i data-lucide="plus" className="w-6 h-6"></i>
+                        </button>
+                        {location && (
+                            <>
+                                <div className="w-px h-8 bg-white/20 mx-1"></div>
+                                <span className="px-3 text-xs font-mono opacity-70">Pg {location}</span>
+                            </>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html> 
